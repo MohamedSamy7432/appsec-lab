@@ -1306,6 +1306,21 @@ def ssrf_result_html(url):
     )
 
 
+SSRF_LOCAL_NOTE = """
+    <div class="card">
+      <span class="tag bad">Run this one locally</span>
+      <p>This lab works by making the app reach its own loopback address. The deployed copy
+      runs on a serverless host, where there is no 127.0.0.1 for it to reach, so the fetch
+      comes back empty there. On your machine:</p>
+      <pre>pip install -r requirements.txt
+python app.py</pre>
+      <p>then open <code>http://127.0.0.1:5000/lab/ssrf</code> and fetch
+      <code>http://127.0.0.1:5000/internal/status</code>. That is the request that proves the
+      bug.</p>
+    </div>
+    """
+
+
 @app.route("/lab/ssrf")
 def lab_ssrf():
     url = request.args.get("url", "")
@@ -1315,6 +1330,7 @@ def lab_ssrf():
     <h1>SSRF in the link preview <span class="tag bad">Vulnerable</span></h1>
     <p class="lead">The preview fetches any URL server-side, including addresses that are only
     reachable from the host itself.</p>
+    {SSRF_LOCAL_NOTE}
 
     <div class="grid">
       <div class="card">
@@ -1365,6 +1381,7 @@ def lab_ssrf_fixed():
     <p class="lead">Only http and https are allowed, and the host is resolved first: if any
     address it resolves to is loopback, private, link-local or reserved, the request is never
     made.</p>
+    {SSRF_LOCAL_NOTE}
 
     <div class="card">
       <h2>The fixed code</h2>
