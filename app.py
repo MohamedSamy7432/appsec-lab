@@ -8,13 +8,28 @@ Do not put real data in it and do not run it as a production service.
 """
 
 import html
+import ipaddress
 import os
+import secrets
+import socket
 import sqlite3
+import uuid
 from datetime import datetime
+from urllib.parse import urlparse
 
-from flask import Flask, abort, g, redirect, render_template_string, request, session, url_for
+import requests
+from flask import (Flask, abort, g, redirect, render_template_string, request,
+                   send_from_directory, session, url_for)
 
 DB_PATH = os.environ.get("APPSEC_LAB_DB", "/tmp/appsec-lab.db")
+
+UPLOAD_DIR = os.environ.get("APPSEC_LAB_UPLOADS", "/tmp/appsec-lab-uploads")
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+UPLOAD_DIR_FIXED = os.environ.get("APPSEC_LAB_UPLOADS_FIXED", "/tmp/appsec-lab-uploads-fixed")
+os.makedirs(UPLOAD_DIR_FIXED, exist_ok=True)
+
+ALLOWED_UPLOAD_EXT = {".png", ".jpg", ".jpeg", ".gif", ".txt"}
+ALLOWED_UPLOAD_MIME = {"image/png", "image/jpeg", "image/gif", "text/plain"}
 
 app = Flask(__name__)
 app.secret_key = "appsec-lab-demo-secret-not-for-production"
@@ -185,6 +200,9 @@ LAYOUT = """<!doctype html>
       <a href="/lab/sqli">SQL injection</a>
       <a href="/lab/idor">IDOR</a>
       <a href="/lab/xss">Stored XSS</a>
+      <a href="/lab/csrf">CSRF</a>
+      <a href="/lab/upload">Upload</a>
+      <a href="/lab/ssrf">SSRF</a>
       <a href="/reset">Reset data</a>
     </nav>
   </div>
@@ -216,7 +234,7 @@ def code(text):
 @app.route("/")
 def home():
     body = """
-    <h1>A small app with three deliberate bugs</h1>
+    <h1>A small app with six deliberate bugs</h1>
     <p class="lead">Each lab below has the vulnerable code, the exact request that exploits it,
     and the fixed version running next to it.</p>
 
@@ -248,12 +266,40 @@ def home():
       <p><a href="/lab/xss">Open the stored XSS lab</a></p>
     </div>
 
+    <div class="card">
+      <span class="tag bad">Vulnerable</span>
+      <h2>4. CSRF on the email change</h2>
+      <p>The email change accepts any POST that carries the session cookie, with no token and
+      no check that the request came from the app's own page, so another site can submit it
+      for a signed-in user.</p>
+      <p><a href="/lab/csrf">Open the CSRF lab</a></p>
+    </div>
+
+    <div class="card">
+      <span class="tag bad">Vulnerable</span>
+      <h2>5. Unrestricted file upload</h2>
+      <p>The upload saves the file under the name the client sent, with any extension, and
+      serves it back from the app's own origin, so an uploaded .html runs as script here.</p>
+      <p><a href="/lab/upload">Open the upload lab</a></p>
+    </div>
+
+    <div class="card">
+      <span class="tag bad">Vulnerable</span>
+      <h2>6. SSRF in the link preview</h2>
+      <p>The preview feature fetches whatever URL it is given, including addresses that only
+      the server can reach, such as 127.0.0.1 and internal hosts.</p>
+      <p><a href="/lab/ssrf">Open the SSRF lab</a></p>
+    </div>
+
     <h2>What the fixed versions do differently</h2>
     <table>
       <tr><th>Bug</th><th>Fix</th></tr>
       <tr><td>SQL injection</td><td>Parameterised queries, so input is data and never SQL</td></tr>
       <tr><td>IDOR</td><td>Every read is scoped to the signed-in user on the server side</td></tr>
       <tr><td>Stored XSS</td><td>Output is escaped, so a message can only ever be text</td></tr>
+      <tr><td>CSRF</td><td>A session-bound token the attacker's page cannot read or guess</td></tr>
+      <tr><td>File upload</td><td>Extension and content-type allowlist, generated filename, no script types served</td></tr>
+      <tr><td>SSRF</td><td>Scheme allowlist, and the resolved address must be public</td></tr>
     </table>
     """
     return page("Home", body)
@@ -741,6 +787,602 @@ def lab_xss_fixed():
     <p><a href="/lab/xss">Back to the vulnerable version</a></p>
     """
     return page("Stored XSS (fixed)", body)
+
+
+# ---------------------------------------------------------------------------
+# Lab 4 - CSRF
+# ---------------------------------------------------------------------------
+
+CSRF_VULNERABLE = """
+@app.route("/lab/csrf/email", methods=["POST"])
+def change_email():
+    # No token and no origin check: any POST that arrives with the
+    # session cookie changes the signed-in user's email.
+    get_db().execute(
+        "UPDATE users SET email = ? WHERE id = ?",
+        (request.form["email"], session["user_id"]),
+    )
+    get_db().commit()
+"""
+
+CSRF_FIXED = """
+@app.route("/lab/csrf/fixed/email", methods=["POST"])
+def change_email_fixed():
+    sent = request.form.get("csrf_token", "")
+    expected = session.get("csrf_token", "")
+    if not expected or not secrets.compare_digest(sent, expected):
+        abort(403)
+    get_db().execute(
+        "UPDATE users SET email = ? WHERE id = ?",
+        (request.form["email"], session["user_id"]),
+    )
+    get_db().commit()
+"""
+
+CSRF_EXPLOIT = """
+1. Sign in as alice and note the email shown on this page.
+2. Open the attacker page. It is a page on another site with a hidden form
+   that posts to /lab/csrf/email, and it submits itself.
+3. The endpoint accepts the POST and alice's email changes, without alice
+   filling in anything.
+
+The browser attaches alice's session cookie because the request goes to this
+origin, and nothing in the request proves it came from a page alice was
+looking at. In a real attack the form would sit on a site somebody sent her a
+link to; here it is served by the demo app so it takes one click to see.
+"""
+
+
+def csrf_token():
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_hex(16)
+    return session["csrf_token"]
+
+
+def current_user():
+    uid = session.get("user_id")
+    if not uid:
+        return None
+    return get_db().execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+
+
+@app.route("/lab/csrf/signin", methods=["POST"])
+def csrf_signin():
+    session["user_id"] = 1
+    session["username"] = "alice"
+    return redirect(url_for("lab_csrf"))
+
+
+@app.route("/lab/csrf")
+def lab_csrf():
+    user = current_user()
+    if user:
+        panel = f"""
+        <p>Signed in as <strong>{html.escape(user["username"])}</strong>.
+        Current email: <strong id="current-email">{html.escape(user["email"])}</strong></p>
+        <form method="post" action="/lab/csrf/email">
+          <label for="ce">New email</label>
+          <input id="ce" name="email" value="alice@example.com" autocomplete="off">
+          <button type="submit">Change email</button>
+        </form>
+        """
+    else:
+        panel = """
+        <form method="post" action="/lab/csrf/signin">
+          <button type="submit">Sign in as alice (demo)</button>
+        </form>
+        """
+    body = f"""
+    <h1>CSRF on the email change <span class="tag bad">Vulnerable</span></h1>
+    <p class="lead">Changing the account email is a POST with no token. The server trusts
+    the session cookie on its own.</p>
+
+    <div class="grid">
+      <div class="card">
+        <h2>The vulnerable code</h2>
+        {code(CSRF_VULNERABLE)}
+      </div>
+      <div class="card">
+        <h2>The fix</h2>
+        {code(CSRF_FIXED)}
+        <p><a href="/lab/csrf/fixed">Run the fixed version</a></p>
+      </div>
+    </div>
+
+    <h2>How to exploit it</h2>
+    {code(CSRF_EXPLOIT)}
+
+    <div class="card">
+      <h2>Try it</h2>
+      {panel}
+      <p><a href="/lab/csrf/attacker">Open the attacker page</a> (it posts the change by itself)</p>
+    </div>
+    """
+    return page("CSRF", body)
+
+
+@app.route("/lab/csrf/email", methods=["POST"])
+def csrf_change_email():
+    if not session.get("user_id"):
+        return redirect(url_for("lab_csrf"))
+    get_db().execute(
+        "UPDATE users SET email = ? WHERE id = ?",
+        (request.form.get("email", ""), session["user_id"]),
+    )
+    get_db().commit()
+    return redirect(url_for("lab_csrf"))
+
+
+@app.route("/lab/csrf/attacker")
+def csrf_attacker():
+    body = """
+    <h1>Some other site</h1>
+    <p class="lead">This page stands in for a page on a different site. It is served by the
+    demo app so the attack takes one click; in a real attack it would be a link somebody
+    sends you.</p>
+    <div class="card">
+      <h2>Free trial, no signup</h2>
+      <p>Claiming your trial...</p>
+      <form id="csrf-form" method="post" action="/lab/csrf/email">
+        <input type="hidden" name="email" value="attacker-controlled@example.com">
+      </form>
+      <script>document.getElementById('csrf-form').submit();</script>
+    </div>
+    <p><a href="/lab/csrf">Back to the lab</a> - the email on that page should have changed.</p>
+    """
+    return page("Another site", body)
+
+
+@app.route("/lab/csrf/fixed")
+def lab_csrf_fixed():
+    user = current_user()
+    if user:
+        panel = f"""
+        <p>Signed in as <strong>{html.escape(user["username"])}</strong>.
+        Current email: <strong>{html.escape(user["email"])}</strong></p>
+        <form method="post" action="/lab/csrf/fixed/email">
+          <input type="hidden" name="csrf_token" value="{csrf_token()}">
+          <label for="fce">New email</label>
+          <input id="fce" name="email" value="alice@example.com" autocomplete="off">
+          <button type="submit">Change email</button>
+        </form>
+        """
+    else:
+        panel = """
+        <form method="post" action="/lab/csrf/signin">
+          <button type="submit">Sign in as alice (demo)</button>
+        </form>
+        """
+    body = f"""
+    <h1>CSRF on the email change <span class="tag good">Fixed</span></h1>
+    <p class="lead">The form now carries a random token tied to this session. A page on
+    another site cannot read it, so it cannot submit a valid request.</p>
+
+    <div class="card">
+      <h2>The fixed code</h2>
+      {code(CSRF_FIXED)}
+    </div>
+
+    <div class="card">
+      <h2>Try it</h2>
+      {panel}
+      <p><a href="/lab/csrf/fixed/attacker">Open the attacker page again</a> - this time it
+      gets a 403 and nothing changes.</p>
+    </div>
+    <p><a href="/lab/csrf">Back to the vulnerable version</a></p>
+    """
+    return page("CSRF (fixed)", body)
+
+
+@app.route("/lab/csrf/fixed/email", methods=["POST"])
+def csrf_change_email_fixed():
+    if not session.get("user_id"):
+        return redirect(url_for("lab_csrf_fixed"))
+    sent = request.form.get("csrf_token", "")
+    expected = session.get("csrf_token", "")
+    if not expected or not secrets.compare_digest(sent, expected):
+        body = """
+        <h1>Request rejected <span class="tag good">Fixed</span></h1>
+        <p class="no">The token was missing or did not match this session, so the email was
+        not changed.</p>
+        <p><a href="/lab/csrf/fixed">Back to the fixed lab</a></p>
+        """
+        return page("Rejected", body, status=403)
+    get_db().execute(
+        "UPDATE users SET email = ? WHERE id = ?",
+        (request.form.get("email", ""), session["user_id"]),
+    )
+    get_db().commit()
+    return redirect(url_for("lab_csrf_fixed"))
+
+
+@app.route("/lab/csrf/fixed/attacker")
+def csrf_attacker_fixed():
+    body = """
+    <h1>Some other site</h1>
+    <p class="lead">The same attack, pointed at the fixed endpoint. It submits by itself and
+    the server rejects it, because this page has no way to know the token.</p>
+    <div class="card">
+      <h2>Free trial, no signup</h2>
+      <p>Claiming your trial...</p>
+      <form id="csrf-form-fixed" method="post" action="/lab/csrf/fixed/email">
+        <input type="hidden" name="email" value="attacker-controlled@example.com">
+      </form>
+      <script>document.getElementById('csrf-form-fixed').submit();</script>
+    </div>
+    <p><a href="/lab/csrf/fixed">Back to the fixed lab</a> - the email should be unchanged.</p>
+    """
+    return page("Another site", body)
+
+
+# ---------------------------------------------------------------------------
+# Lab 5 - Unrestricted file upload
+# ---------------------------------------------------------------------------
+
+UPLOAD_VULNERABLE = """
+@app.route("/lab/upload", methods=["POST"])
+def upload():
+    f = request.files["file"]
+    # The name and the type are whatever the client sent.
+    f.save(os.path.join(UPLOAD_DIR, f.filename))
+    return redirect(url_for("lab_upload"))
+
+@app.route("/lab/upload/files/<path:name>")
+def uploaded(name):
+    # Served from the app's own origin, with the type Flask guesses
+    # from the extension.
+    return send_from_directory(UPLOAD_DIR, name)
+"""
+
+UPLOAD_FIXED = """
+ALLOWED_EXT = {".png", ".jpg", ".jpeg", ".gif", ".txt"}
+ALLOWED_MIME = {"image/png", "image/jpeg", "image/gif", "text/plain"}
+
+@app.route("/lab/upload/fixed", methods=["POST"])
+def upload_fixed():
+    f = request.files["file"]
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in ALLOWED_EXT or f.mimetype not in ALLOWED_MIME:
+        return "rejected: only images and plain text", 400
+    name = uuid.uuid4().hex + ext       # the client's name is never used
+    f.save(os.path.join(UPLOAD_DIR, name))
+    return redirect(url_for("lab_upload_fixed"))
+
+@app.route("/lab/upload/fixed/files/<path:name>")
+def uploaded_file_fixed(name):
+    response = send_from_directory(UPLOAD_DIR_FIXED, name)
+    # No guessing at the type, and never sniff a different one.
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+"""
+
+UPLOAD_EXPLOIT = """
+1. Save a file called proof.html containing:
+
+     <script>alert(document.cookie)</script>
+
+2. Upload it on this page and open it from the file list.
+3. It is served as text/html from this app's own origin, so the script runs
+   with this site's cookies and can read the page around it.
+
+A .py file is accepted and stored unchanged as well. Here it is only served as
+text, but on a host that serves that folder through an interpreter, or runs
+whatever lands in an uploads directory, the same upload is code execution. The
+bug is the missing validation, not what this particular host does with the file.
+"""
+
+
+def uploaded_files():
+    try:
+        names = sorted(os.listdir(UPLOAD_DIR))
+    except FileNotFoundError:
+        names = []
+    return [n for n in names if not n.startswith(".")]
+
+
+@app.route("/lab/upload")
+def lab_upload():
+    names = uploaded_files()
+    listing = "".join(
+        f'<li><a href="/lab/upload/files/{html.escape(n)}">{html.escape(n)}</a></li>'
+        for n in names
+    ) or "<li>Nothing uploaded yet.</li>"
+    body = f"""
+    <h1>Unrestricted file upload <span class="tag bad">Vulnerable</span></h1>
+    <p class="lead">The upload keeps the client's filename and extension, saves the file, and
+    serves it back from the app's own origin.</p>
+
+    <div class="grid">
+      <div class="card">
+        <h2>The vulnerable code</h2>
+        {code(UPLOAD_VULNERABLE)}
+      </div>
+      <div class="card">
+        <h2>The fix</h2>
+        {code(UPLOAD_FIXED)}
+        <p><a href="/lab/upload/fixed">Run the fixed version</a></p>
+      </div>
+    </div>
+
+    <h2>How to exploit it</h2>
+    {code(UPLOAD_EXPLOIT)}
+
+    <div class="card">
+      <h2>Try it</h2>
+      <form method="post" action="/lab/upload" enctype="multipart/form-data">
+        <label for="uf">File</label>
+        <input id="uf" type="file" name="file">
+        <button type="submit">Upload</button>
+      </form>
+    </div>
+
+    <h2>Uploaded files</h2>
+    <ul>{listing}</ul>
+    """
+    return page("File upload", body)
+
+
+@app.route("/lab/upload", methods=["POST"])
+def upload_file():
+    f = request.files.get("file")
+    if f is None or not f.filename:
+        return redirect(url_for("lab_upload"))
+    name = os.path.basename(f.filename)
+    f.save(os.path.join(UPLOAD_DIR, name))
+    return redirect(url_for("lab_upload"))
+
+
+@app.route("/lab/upload/files/<path:name>")
+def uploaded_file(name):
+    return send_from_directory(UPLOAD_DIR, name)
+
+
+@app.route("/lab/upload/fixed/files/<path:name>")
+def uploaded_file_fixed(name):
+    response = send_from_directory(UPLOAD_DIR_FIXED, name)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.route("/lab/upload/fixed")
+def lab_upload_fixed():
+    try:
+        names = sorted(os.listdir(UPLOAD_DIR_FIXED))
+    except FileNotFoundError:
+        names = []
+    names = [n for n in names if not n.startswith(".")]
+    listing = "".join(
+        f'<li><a href="/lab/upload/fixed/files/{html.escape(n)}">{html.escape(n)}</a></li>'
+        for n in names
+    ) or "<li>Nothing uploaded yet.</li>"
+    body = f"""
+    <h1>Unrestricted file upload <span class="tag good">Fixed</span></h1>
+    <p class="lead">Only images and plain text are accepted, the content type has to agree with
+    the extension, and the stored name is generated here so the client cannot choose it.</p>
+
+    <div class="card">
+      <h2>The fixed code</h2>
+      {code(UPLOAD_FIXED)}
+    </div>
+
+    <div class="card">
+      <h2>Try the same upload here</h2>
+      <form method="post" action="/lab/upload/fixed" enctype="multipart/form-data">
+        <label for="uff">File</label>
+        <input id="uff" type="file" name="file">
+        <button type="submit">Upload</button>
+      </form>
+      <p>proof.html is rejected: the extension is not on the list.</p>
+    </div>
+
+    <h2>Uploaded files</h2>
+    <ul>{listing}</ul>
+    <p><a href="/lab/upload">Back to the vulnerable version</a></p>
+    """
+    return page("File upload (fixed)", body)
+
+
+@app.route("/lab/upload/fixed", methods=["POST"])
+def upload_file_fixed():
+    f = request.files.get("file")
+    if f is None or not f.filename:
+        return redirect(url_for("lab_upload_fixed"))
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in ALLOWED_UPLOAD_EXT or f.mimetype not in ALLOWED_UPLOAD_MIME:
+        body = f"""
+        <h1>Upload rejected <span class="tag good">Fixed</span></h1>
+        <p class="no">The file <strong>{html.escape(f.filename)}</strong> was not accepted.
+        Allowed: {", ".join(sorted(ALLOWED_UPLOAD_EXT))}, and the content type has to match.</p>
+        <p><a href="/lab/upload/fixed">Back to the fixed lab</a></p>
+        """
+        return page("Rejected", body, status=400)
+    name = uuid.uuid4().hex + ext
+    f.save(os.path.join(UPLOAD_DIR_FIXED, name))
+    return redirect(url_for("lab_upload_fixed"))
+
+
+# ---------------------------------------------------------------------------
+# Lab 6 - SSRF
+# ---------------------------------------------------------------------------
+
+SSRF_VULNERABLE = """
+@app.route("/lab/ssrf")
+def preview():
+    url = request.args.get("url", "")
+    # No scheme check and no host check: the server fetches whatever
+    # it is given, including addresses only the server can reach.
+    resp = requests.get(url, timeout=4)
+    return resp.text[:2000]
+"""
+
+SSRF_FIXED = """
+def is_public_url(url):
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False, "only http and https URLs are allowed"
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except socket.gaierror:
+        return False, "the host does not resolve"
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False, str(ip) + " is an internal address"
+    return True, ""
+"""
+
+SSRF_EXPLOIT = """
+1. Paste http://127.0.0.1:5000/internal/status into the box.
+2. The app fetches it from the server, so the request comes from inside the
+   host, and the internal page answers.
+3. The same address is refused to you directly: /internal/status checks that
+   the request came from the host itself.
+
+On the deployed copy the loopback address may not resolve, because a
+serverless host has nothing listening on 127.0.0.1. Run the app locally to see
+the fetch succeed; the bug is the same either way.
+"""
+
+
+def is_public_url(url):
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False, "only http and https URLs are allowed"
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except socket.gaierror:
+        return False, "the host does not resolve"
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False, str(ip) + " is an internal address"
+    return True, ""
+
+
+@app.route("/internal/status")
+def internal_status():
+    remote = request.remote_addr or ""
+    if remote not in ("127.0.0.1", "::1"):
+        body = """
+        <h1>Internal service</h1>
+        <p class="no">This page only answers requests that come from the host itself.</p>
+        <p>Fetched through the SSRF lab it answers; opened directly it does not.</p>
+        """
+        return page("Internal only", body, status=403)
+    body = """
+    <h1>Internal service</h1>
+    <p class="ok">Internal only. If you can read this in your own browser, something is
+    wrong.</p>
+    <pre>service: internal-status
+build: demo
+note: this page is only meant to be reachable from the host</pre>
+    """
+    return page("Internal status", body)
+
+
+def ssrf_fetch(url):
+    """Return (status, content_type, body, error)."""
+    try:
+        resp = requests.get(url, timeout=4, allow_redirects=True)
+        text = resp.text[:1500]
+        return resp.status_code, resp.headers.get("content-type", ""), text, ""
+    except requests.RequestException as error:
+        return None, "", "", f"{type(error).__name__}: {error}"
+
+
+def ssrf_result_html(url):
+    if not url:
+        return ""
+    status, content_type, text, error = ssrf_fetch(url)
+    if error:
+        return (
+            '<div class="card"><span class="tag bad">Fetch failed</span>'
+            f'<p class="no">{html.escape(error)}</p></div>'
+        )
+    return (
+        '<div class="card"><span class="tag bad">Fetched by the server</span>'
+        f"<p>Status {status}, content type {html.escape(content_type) or 'unknown'}</p>"
+        f"<pre>{html.escape(text)}</pre></div>"
+    )
+
+
+@app.route("/lab/ssrf")
+def lab_ssrf():
+    url = request.args.get("url", "")
+    port = request.environ.get("SERVER_PORT", "5000")
+    local_target = f"http://127.0.0.1:{port}/internal/status"
+    body = f"""
+    <h1>SSRF in the link preview <span class="tag bad">Vulnerable</span></h1>
+    <p class="lead">The preview fetches any URL server-side, including addresses that are only
+    reachable from the host itself.</p>
+
+    <div class="grid">
+      <div class="card">
+        <h2>The vulnerable code</h2>
+        {code(SSRF_VULNERABLE)}
+      </div>
+      <div class="card">
+        <h2>The fix</h2>
+        {code(SSRF_FIXED)}
+        <p><a href="/lab/ssrf/fixed">Run the fixed version</a></p>
+      </div>
+    </div>
+
+    <h2>How to exploit it</h2>
+    {code(SSRF_EXPLOIT)}
+
+    <div class="card">
+      <h2>Try it</h2>
+      <form method="get" action="/lab/ssrf">
+        <label for="su">URL to preview</label>
+        <input id="su" name="url" value="{html.escape(url) or local_target}" autocomplete="off">
+        <button type="submit">Fetch</button>
+      </form>
+      <p>Internal target: <code>{html.escape(local_target)}</code></p>
+      {ssrf_result_html(url)}
+    </div>
+    """
+    return page("SSRF", body)
+
+
+@app.route("/lab/ssrf/fixed")
+def lab_ssrf_fixed():
+    url = request.args.get("url", "")
+    result = ""
+    if url:
+        ok, reason = is_public_url(url)
+        if ok:
+            result = ssrf_result_html(url)
+        else:
+            result = (
+                '<div class="card"><span class="tag good">Blocked</span>'
+                f'<p class="ok">Refused before the request was made: {html.escape(reason)}.</p></div>'
+            )
+    port = request.environ.get("SERVER_PORT", "5000")
+    local_target = f"http://127.0.0.1:{port}/internal/status"
+    body = f"""
+    <h1>SSRF in the link preview <span class="tag good">Fixed</span></h1>
+    <p class="lead">Only http and https are allowed, and the host is resolved first: if any
+    address it resolves to is loopback, private, link-local or reserved, the request is never
+    made.</p>
+
+    <div class="card">
+      <h2>The fixed code</h2>
+      {code(SSRF_FIXED)}
+    </div>
+
+    <div class="card">
+      <h2>Try the same target here</h2>
+      <form method="get" action="/lab/ssrf/fixed">
+        <label for="fsu">URL to preview</label>
+        <input id="fsu" name="url" value="{html.escape(url) or local_target}" autocomplete="off">
+        <button type="submit">Fetch</button>
+      </form>
+      {result}
+    </div>
+    <p><a href="/lab/ssrf">Back to the vulnerable version</a></p>
+    """
+    return page("SSRF (fixed)", body)
 
 
 init_db()
