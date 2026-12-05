@@ -4,6 +4,8 @@ A small web application with six deliberate security bugs, built so each bug can
 next to its fix: the vulnerable code, the request that exploits it, and the fixed version
 running on the same site.
 
+**Live demo:** https://appsec-lab.vercel.app
+
 > **Intentionally vulnerable.** This app exists to demonstrate security bugs. Everything in it
 > is fake. Do not put real data in it, do not reuse the code as-is, and do not run it as a
 > production service.
