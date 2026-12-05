@@ -79,7 +79,3 @@ vercel.json      Vercel Python build and routes
 
 It is a study aid and an interview demo. Showing a bug you can trigger, explain, and then fix
 is a different conversation from describing one.
-
-## License
-
-MIT
