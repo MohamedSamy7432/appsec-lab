@@ -54,6 +54,11 @@ python app.py
 
 Then open http://localhost:5000.
 
+> **The SSRF lab needs this local run.** It works by making the app fetch its own loopback
+> address, and the deployed copy on Vercel runs on a serverless host with no 127.0.0.1 to reach,
+> so the fetch comes back empty there. Locally, `pip install -r requirements.txt` then
+> `python app.py`, and open http://127.0.0.1:5000/lab/ssrf to see it work.
+
 Python 3.9 or newer is enough. Flask runs the app and `requests` is used by the SSRF lab to
 fetch the URL you give it. The SQLite database is created in `/tmp/appsec-lab.db` on first start
 and seeded with fake users, orders and messages. Uploads go to `/tmp/appsec-lab-uploads`.
@@ -85,7 +90,7 @@ only and belong to nobody.
 | Stored XSS | post a comment with `<script>alert(document.cookie)</script>` | the script runs when the page renders |
 | CSRF | sign in, then open `/lab/csrf/attacker` | the email changes without you touching the form |
 | Upload | upload `proof.html` containing `<script>alert(1)</script>` and open it | the script runs from the app's own origin |
-| SSRF | open `/lab/ssrf?url=http://127.0.0.1:5000/internal/status` | the internal page, which `/internal/status` refuses to show you directly |
+| SSRF | open `/lab/ssrf?url=http://127.0.0.1:5000/internal/status` (local run only, see above) | the internal page, which `/internal/status` refuses to show you directly |
 
 Every fixed page answers the same attempt with a refusal: a failed login, a 404, escaped text,
 a 403, a 400, or "Refused before the request was made".
