@@ -189,6 +189,8 @@ LAYOUT = """<!doctype html>
   .msg .meta { color: var(--muted); font-size: 12px; }
   .ok { color: var(--good); } .no { color: var(--bad); }
   footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); margin-top: 40px; padding-top: 16px; }
+  footer p { margin: 0 0 6px; }
+  footer .byline { color: var(--text); }
 </style>
 </head>
 <body>
@@ -210,8 +212,10 @@ LAYOUT = """<!doctype html>
 <main class="wrap">
 {{ body|safe }}
 <footer>
-  Demo application. All accounts, orders and messages are invented.
-  Do not run this with real data.
+  <p class="byline">Built by Mohamed Samy. His portfolio:
+  <a href="https://mohamedsamy-portfolio.vercel.app">mohamedsamy-portfolio.vercel.app</a></p>
+  <p>Demo application. All accounts, orders and messages are invented.
+  Do not run this with real data.</p>
 </footer>
 </main>
 </body>
